@@ -1,0 +1,9 @@
+data/
+*.csv
+*.parquet
+*.pkl
+*.xlsx
+__pycache__/
+*.pyc
+.DS_Store
+*.ipynb
