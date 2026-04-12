@@ -114,17 +114,3 @@ step01, step02는 분기별로 중간저장하여 중단 후 재실행 시 이�
 | `insample_cj_{BNS/ABD/Common}.csv` | step05-1 | HAR-RV-CJ 확장모델 In-sample 결과 |
 | `oos_{BNS/ABD/Common}.csv` | step05 | Rolling OOS RMSE, 계수, p-value |
 | `oos_cj_{BNS/ABD/Common}.csv` | step05-1 | HAR-RV-CJ 확장모델 OOS 결과 |
-
-## MFIV 산출 방법론
-
-VKOSPI 방법론 준수 (KRX 「코스피 200 변동성지수 산출방법」 2024.04):
-
-| 항목 | 구현 | 근거 |
-|------|------|------|
-| 가격 | 5분 bin 내 마지막 체결가 (약정가격) | VKOSPI §2.8 |
-| K0 | F 이상이면서 가장 가까운 행사가격 | VKOSPI §2.5 |
-| 선도지수 F | 선물가격 기준, \|C-P\| 최소인 행사가에서 산출 | VKOSPI §2.4 |
-| Truncation | 연속 3개 0.01pt → 외가격 전부 절단 | VKOSPI §2.8 |
-| Q(K0) | 콜·풋 평균가격 | VKOSPI §2.8 |
-| 금리 | CD91일물, flat term structure | VKOSPI §2.3 |
-| 만기 제외 | DTE ≤ 3일 → 차근월 사용 | 논문 §4 |
