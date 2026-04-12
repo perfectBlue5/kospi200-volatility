@@ -1,17 +1,27 @@
 """
 step03_realized_variance.py
 ───────────────────────────
-5분 MFIV 시계열 → RV / BPV / TPQ 계산 + BNS / ABD 점프 감지 → CSV 저장
+5분 시계열 → RV / BPV / TPQ 계산 + BNS / ABD 점프 감지 → parquet 저장
 
-입력:  output/mfiv_5min.csv
-출력:  output/mfiv_variance.csv
+입력:
+  output/mfiv_5min.parquet     → output/mfiv_variance.parquet
+  output/futures_5min.parquet  → output/futures_variance.parquet
 
-논문 핵심 수식:
-  식(2.11)  RV  = Σ r²
-  식(2.13)  BPV = μ₁⁻² × M/(M-2) × Σ|r_j||r_{j-2}|  (staggered k=1)
-  식(2.15)  TPQ = μ_{4/3}⁻³ × M²/(M-4) × Σ|r_j|^(4/3)|r_{j-2}|^(4/3)|r_{j-4}|^(4/3)
-  식(2.14)  BNS z-score
-  식(2.17)  ABD z-score
+처리 흐름:
+  1. 5분 시계열 로드 → 일별 수익률 계산
+     - MFIV:   level difference (§4: "interval differences of mid levels")
+               단, 정확히 5분 전 체결이 있는 구간만 사용.
+               step02에서 ffill 제거로 체결 없는 구간이 빠지므로
+               단순 shift(1) 사용 시 10분/15분 간격 차이가 섞임.
+               prev_time = obsdatetime - 5min 기준으로 merge하여
+               정확히 5분 간격인 구간만 return 계산.
+     - 선물:   log-return (표준 수익률, shift(1) — 선물은 ffill 유지)
+  2. staggered BPV / TPQ 계산 (k=1, 식 2.19~2.20)
+     - lag가 유효한 구간만 합산 (첫 2/4개 구간 자동 제외)
+     - 일별 실제 구간 수 M을 데이터에서 직접 계산 (단축거래일 자동 반영)
+  3. BNS test: 일별 점프 존재 여부 (식 2.16, α=0.001)
+  4. ABD test: 구간별 점프 여부 → 일별 집계 (식 2.18, α=0.0001)
+  5. 공통 점프: BNS ∩ ABD (보수적 접근)
 """
 
 import numpy as np
@@ -20,157 +30,217 @@ import scipy.stats as stats
 import scipy.special as special
 
 from config import (
-    OUTPUT_ROOT,
-    M_AFTER, M_BEFORE, M_CHANGE_DATE,
+    MFIV_5MIN_PATH, FUTURES_5MIN_PATH,
+    MFIV_VARIANCE_PATH, FUTURES_VARIANCE_PATH,
     ALPHA_BNS, ALPHA_ABD,
 )
 
-INPUT_PATH  = OUTPUT_ROOT / "mfiv_5min.csv"
-OUTPUT_PATH = OUTPUT_ROOT / "mfiv_variance.csv"
-
 # ── 상수 ─────────────────────────────────────────────────────────────────────
-MU1       = np.sqrt(2 / np.pi)                                  # E[|Z|]
-MU4OVER3  = 2**(2/3) * special.gamma(7/6) / special.gamma(1/2) # E[|Z|^(4/3)]
-THETA     = MU1**(-4) + 2 * MU1**(-2) - 5
-
-M_CHANGE  = pd.Timestamp(M_CHANGE_DATE)
+MU1      = np.sqrt(2 / np.pi)
+MU4OVER3 = 2 ** (2 / 3) * special.gamma(7 / 6) / special.gamma(1 / 2)
+THETA    = MU1 ** (-4) + 2 * MU1 ** (-2) - 5
 
 
-def get_M(obsdate: pd.Timestamp) -> int:
-    """날짜에 따른 M 반환 (거래시간 변경 반영)."""
-    return M_AFTER if obsdate >= M_CHANGE else M_BEFORE
+# ── 수익률 계산 ───────────────────────────────────────────────────────────────
 
-
-# ── 핵심 계산 ─────────────────────────────────────────────────────────────────
-
-def compute_rv_bpv_tpq(df_5min: pd.DataFrame) -> pd.DataFrame:
+def compute_returns_mfiv(df_5min: pd.DataFrame) -> pd.DataFrame:
     """
-    5분 MFIV 수익률 → RV, BPV, TPQ (일별).
+    MFIV 5분 level difference 계산.
+    r_{t,j} = MFIV²_{t,j} - MFIV²_{t,j-5min}
 
-    df_5min 컬럼: obsdate, obsdatetime, mfiv2
-    returns: obsdate별 rv, bpv, tpq, M
+    step02에서 ffill을 제거했으므로 체결 없는 5분 구간이 빠져있음.
+    단순 shift(1)을 쓰면 10분/15분 간격 차이가 5분 차이처럼 계산되는 문제 발생.
+    → prev_time = obsdatetime - 5min 기준으로 merge하여
+      정확히 5분 전 체결이 있는 구간만 return 계산.
     """
     df = df_5min.sort_values(["obsdate", "obsdatetime"]).copy()
 
-    # 수익률: log 차분 (식 2.8 참조; MFIV를 stochastic vol로 모델링)
+    # 현재 시각에서 정확히 5분 전 시각 계산
+    df["prev_time"] = df["obsdatetime"] - pd.Timedelta("5min")
+
+    # (obsdate, obsdatetime) → price lookup 테이블
+    price_lookup = df.set_index(["obsdate", "obsdatetime"])["price"]
+
+    # prev_time 기준으로 이전 가격 조회
+    # (obsdate, prev_time) 쌍이 price_lookup에 없으면 NaN
+    prev_idx = list(zip(df["obsdate"], df["prev_time"]))
+    df["prev_price"] = [price_lookup.get(idx, np.nan) for idx in prev_idx]
+
+    df["ret"] = df["price"] - df["prev_price"]
+
+    # 정확히 5분 전 체결이 없는 구간은 NaN → 제거
+    df = df.dropna(subset=["ret"]).reset_index(drop=True)
+
+    return df[["obsdate", "obsdatetime", "price", "ret"]]
+
+
+def compute_returns_futures(df_5min: pd.DataFrame) -> pd.DataFrame:
+    """
+    선물 5분 log-return 계산.
+    r_{t,j} = log(P_{t,j}) - log(P_{t,j-1})
+
+    선물은 ffill 유지이므로 shift(1) 사용 가능.
+    첫 구간(shift 결과 NaN)은 dropna로 제거.
+    """
+    df = df_5min.sort_values(["obsdate", "obsdatetime"]).copy()
     df["ret"] = (
-        df.groupby("obsdate")["mfiv2"]
-        .transform(lambda x: np.log(x) - np.log(x.shift(1)))
+        df.groupby("obsdate")["price"]
+        .transform(lambda x: np.log(x.replace(0, np.nan))
+                              - np.log(x.shift(1).replace(0, np.nan)))
     )
-    df = df.dropna(subset=["ret"]).copy()
+    return df.dropna(subset=["ret"]).reset_index(drop=True)
 
-    # staggered 수익률 (k=1 → shift(2), shift(4) 사용)
-    df["ret_lag2"] = df.groupby("obsdate")["ret"].transform(lambda x: x.shift(2)).fillna(0)
-    df["ret_lag4"] = df.groupby("obsdate")["ret"].transform(lambda x: x.shift(4)).fillna(0)
 
-    # 구간별 적분값
-    df["rv_i"]  = df["ret"] ** 2
-    df["bpv_i"] = np.abs(df["ret"]) * np.abs(df["ret_lag2"])
-    df["tpq_i"] = (
-        np.abs(df["ret"])**(4/3) *
-        np.abs(df["ret_lag2"])**(4/3) *
-        np.abs(df["ret_lag4"])**(4/3)
+# ── staggered lag 계산 (공통) ─────────────────────────────────────────────────
+
+def _add_staggered_lags(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    staggered returns k=1:
+      ret_lag2: r_{t,j-2}  (BPV, TPQ 공통)
+      ret_lag4: r_{t,j-4}  (TPQ 전용)
+
+    groupby("obsdate") 안에서 shift → 날짜 경계를 넘지 않음.
+    lag가 없는 행(NaN)은 그대로 유지 — 이후 dropna로 각 지표별 유효 구간만 집계.
+
+    주의: MFIV의 경우 compute_returns_mfiv에서 이미 불연속 구간을 제거했으므로
+    여기서의 shift(2), shift(4)는 연속된 유효 return 시계열 내에서만 동작함.
+    """
+    df = df.copy()
+    df["ret_lag2"] = df.groupby("obsdate")["ret"].transform(lambda x: x.shift(2))
+    df["ret_lag4"] = df.groupby("obsdate")["ret"].transform(lambda x: x.shift(4))
+    return df
+
+
+# ── RV / BPV / TPQ 계산 ──────────────────────────────────────────────────────
+
+def compute_rv_bpv_tpq(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    일별 RV, BPV, TPQ 계산 (staggered k=1, 식 2.11~2.15, 2.19~2.20).
+
+    - RV:  전체 구간 합산 (식 2.11)
+    - BPV: lag2 유효 구간만 합산, 스케일 μ₁⁻² × M/(M-2) (식 2.19)
+    - TPQ: lag2, lag4 유효 구간만 합산, 스케일 μ₄/₃⁻³ × M²/(M-4) (식 2.20)
+
+    M: 날짜별 실제 수익률 구간 수 (단축거래일 자동 반영)
+    """
+    df = _add_staggered_lags(df)
+
+    df["rv_i"] = df["ret"] ** 2
+
+    df_bpv = df.dropna(subset=["ret_lag2"]).copy()
+    df_bpv["bpv_i"] = np.abs(df_bpv["ret"]) * np.abs(df_bpv["ret_lag2"])
+
+    df_tpq = df.dropna(subset=["ret_lag2", "ret_lag4"]).copy()
+    df_tpq["tpq_i"] = (
+        np.abs(df_tpq["ret"]) ** (4 / 3) *
+        np.abs(df_tpq["ret_lag2"]) ** (4 / 3) *
+        np.abs(df_tpq["ret_lag4"]) ** (4 / 3)
     )
 
-    # 날짜별 M 할당
-    date_M = (
-        df[["obsdate"]].drop_duplicates()
-        .assign(M=lambda x: x["obsdate"].apply(get_M))
+    daily_rv = (
+        df.groupby("obsdate")
+        .agg(M=("rv_i", "count"), rv=("rv_i", "sum"))
+        .reset_index()
     )
-    df = df.merge(date_M, on="obsdate")
+    daily_bpv = (
+        df_bpv.groupby("obsdate")["bpv_i"].sum()
+        .reset_index().rename(columns={"bpv_i": "bpv_raw"})
+    )
+    daily_tpq = (
+        df_tpq.groupby("obsdate")["tpq_i"].sum()
+        .reset_index().rename(columns={"tpq_i": "tpq_raw"})
+    )
 
-    # 일별 집계
-    daily = df.groupby("obsdate").agg(
-        M=("M", "last"),
-        rv=("rv_i", "sum"),
-        bpv_raw=("bpv_i", "sum"),
-        tpq_raw=("tpq_i", "sum"),
-    ).reset_index()
+    daily = (
+        daily_rv
+        .merge(daily_bpv, on="obsdate", how="left")
+        .merge(daily_tpq, on="obsdate", how="left")
+        .fillna({"bpv_raw": 0.0, "tpq_raw": 0.0})
+    )
 
-    # BPV 보정 (식 2.13: μ₁⁻² × M/(M-2))
-    daily["bpv"] = MU1**(-2) * (daily["M"] / (daily["M"] - 2)) * daily["bpv_raw"]
-    # TPQ 보정 (식 2.15: μ_{4/3}⁻³ × M²/(M-4))
-    daily["tpq"] = MU4OVER3**(-3) * (daily["M"]**2 / (daily["M"] - 4)) * daily["tpq_raw"]
+    daily["bpv"] = MU1 ** (-2) * (daily["M"] / (daily["M"] - 2)) * daily["bpv_raw"]
+    daily["tpq"] = MU4OVER3 ** (-3) * (daily["M"] ** 2 / (daily["M"] - 4)) * daily["tpq_raw"]
 
     return daily[["obsdate", "M", "rv", "bpv", "tpq"]]
 
 
-def detect_jumps(daily: pd.DataFrame) -> pd.DataFrame:
+# ── BNS 점프 감지 ─────────────────────────────────────────────────────────────
+
+def detect_jumps_bns(daily: pd.DataFrame) -> pd.DataFrame:
     """
-    BNS 검정 (식 2.14~2.16) + ABD 검정 (식 2.17~2.18) 적용.
-    공통 점프(Common) = BNS ∩ ABD.
+    BNS test (식 2.16, Barndorff-Nielsen & Shephard 2006).
     """
     df = daily.copy()
 
-    # BNS z-score (식 2.16)
     safe_bpv2 = df["bpv"].replace(0, np.nan)
-    df["zscore_BNS"] = (
-        np.sqrt(THETA * np.maximum(1, df["tpq"] / safe_bpv2**2) / df["M"])
+    threshold = (
+        np.sqrt(THETA * np.maximum(1.0, df["tpq"] / safe_bpv2 ** 2) / df["M"])
         * stats.norm.ppf(1 - ALPHA_BNS)
     )
-    df["jumpratio"]  = (df["rv"] - df["bpv"]) / df["rv"].replace(0, np.nan)
-    df["jump_BNS"]   = (df["jumpratio"] > df["zscore_BNS"]).astype(int)
+    jump_ratio     = (df["rv"] - df["bpv"]) / df["rv"].replace(0, np.nan)
+    df["jump_BNS"] = (jump_ratio > threshold).astype(int)
+    df["jv_BNS"]   = df["jump_BNS"] * np.maximum(df["rv"] - df["bpv"], 0.0)
+    df["cv_BNS"]   = df["rv"] - df["jv_BNS"]
 
-    # CV / JV (BNS)
-    df["jv_BNS"] = df["jump_BNS"] * np.maximum(df["rv"] - df["bpv"], 0)
-    df["cv_BNS"] = df["rv"] - df["jv_BNS"]
-
-    # ABD: intradaily에서 계산해야 정확하지만
-    # daily 수준에서는 "BNS가 있으면 ABD도 있다"는 보수적 교집합 사용
-    # → 아래 함수에서 5min 데이터를 별도로 받아 처리
     return df
 
 
-def detect_jumps_abd(df_5min: pd.DataFrame, daily: pd.DataFrame) -> pd.DataFrame:
+# ── ABD 점프 감지 ─────────────────────────────────────────────────────────────
+
+def detect_jumps_abd(df_ret: pd.DataFrame, daily: pd.DataFrame) -> pd.DataFrame:
     """
-    ABD 검정 (식 2.17~2.18): 구간별 수익률 이상치 감지.
-    날짜별로 존재 여부(jump_ABD_exist)와 구간별 점프분산(jv_ABD) 집계.
+    ABD test (식 2.18, Andersen, Bollerslev & Dobrev 2007).
     """
-    df = df_5min.sort_values(["obsdate", "obsdatetime"]).copy()
-    df["ret"] = (
-        df.groupby("obsdate")["mfiv2"]
-        .transform(lambda x: np.log(x) - np.log(x.shift(1)))
+    df = _add_staggered_lags(df_ret)
+    df["rv_i"] = df["ret"] ** 2
+
+    df_bpv = df.dropna(subset=["ret_lag2"]).copy()
+    df_bpv["bpv_i_raw"] = np.abs(df_bpv["ret"]) * np.abs(df_bpv["ret_lag2"])
+    bpv_sum = (
+        df_bpv.groupby("obsdate")["bpv_i_raw"].sum()
+        .reset_index()
     )
-    df = df.dropna(subset=["ret"]).copy()
-    df["ret_lag2"] = df.groupby("obsdate")["ret"].transform(lambda x: x.shift(2)).fillna(0)
+    bpv_sum.columns = ["obsdate", "bpv_raw_sum"]
 
-    # BPV 재계산 (구간별)
-    df["bpv_i"] = MU1**(-2) * np.abs(df["ret"]) * np.abs(df["ret_lag2"])
-
-    # 날짜별 M 및 bpv 합산
-    date_M = (
-        df[["obsdate"]].drop_duplicates()
-        .assign(M=lambda x: x["obsdate"].apply(get_M))
+    M_daily = (
+        df.groupby("obsdate")["ret"].count()
+        .reset_index()
     )
-    df = df.merge(date_M, on="obsdate")
-    df["bpv_daily"] = df.groupby("obsdate")["bpv_i"].transform("sum")
-    df["bpv_daily"] = df["bpv_daily"] * MU1**(-2) * (df["M"] / (df["M"] - 2))
+    M_daily.columns = ["obsdate", "M"]
 
-    # ABD 임계값 (식 2.18)
-    beta_ABD = 1 - (1 - ALPHA_ABD) ** (1 / df["M"])
-    df["zscore_ABD"] = np.sqrt(df["bpv_daily"] / df["M"]) * stats.norm.ppf(1 - beta_ABD / 2)
-    df["jump_ABD"]   = (np.abs(df["ret"]) > df["zscore_ABD"]).astype(int)
+    df = df.merge(M_daily, on="obsdate", how="left")
+    df = df.merge(bpv_sum, on="obsdate", how="left")
 
-    # 구간별 점프분산
-    df["rv_i"]  = df["ret"]**2
+    df["bpv_raw_sum"] = df["bpv_raw_sum"].fillna(0.0)
+    df["bpv_daily"]   = MU1 ** (-2) * (df["M"] / (df["M"] - 2)) * df["bpv_raw_sum"]
+
+    beta_ABD         = 1 - (1 - ALPHA_ABD) ** (1.0 / df["M"])
+    df["zscore_ABD"] = (
+        np.sqrt(df["bpv_daily"] / df["M"])
+        * stats.norm.ppf(1 - beta_ABD / 2)
+    )
+    df["jump_ABD"] = (np.abs(df["ret"]) > df["zscore_ABD"]).astype(int)
     df["jv_ABD_i"] = df["jump_ABD"] * df["rv_i"]
+    df["cv_ABD_i"] = (1 - df["jump_ABD"]) * df["rv_i"]
 
-    # 일별 집계
-    abd_daily = df.groupby("obsdate").agg(
-        jump_ABD_sum=("jump_ABD", "sum"),
-        jv_ABD=("jv_ABD_i", "sum"),
-        cv_ABD=("rv_i", lambda x: x[df.loc[x.index, "jump_ABD"] == 0].sum()),
-        zscore_ABD=("zscore_ABD", "last"),
-    ).reset_index()
+    abd_daily = (
+        df.groupby("obsdate")
+        .agg(
+            jump_ABD_sum=("jump_ABD",   "sum"),
+            jv_ABD      =("jv_ABD_i",   "sum"),
+            cv_ABD      =("cv_ABD_i",   "sum"),
+            zscore_ABD  =("zscore_ABD", "last"),
+        )
+        .reset_index()
+    )
     abd_daily["jump_ABD_exist"] = (abd_daily["jump_ABD_sum"] > 0).astype(int)
 
-    # 기존 daily와 합치기
-    daily = daily.merge(abd_daily[[
-        "obsdate", "jump_ABD_exist", "jump_ABD_sum",
-        "jv_ABD", "cv_ABD", "zscore_ABD"
-    ]], on="obsdate", how="left")
+    daily = daily.merge(
+        abd_daily[["obsdate", "jump_ABD_exist", "jump_ABD_sum",
+                   "jv_ABD", "cv_ABD", "zscore_ABD"]],
+        on="obsdate", how="left"
+    )
 
-    # 공통 점프 (BNS ∩ ABD, 논문 기준)
     daily["jump_common"] = (
         (daily["jump_BNS"] == 1) & (daily["jump_ABD_exist"] == 1)
     ).astype(int)
@@ -178,35 +248,75 @@ def detect_jumps_abd(df_5min: pd.DataFrame, daily: pd.DataFrame) -> pd.DataFrame
     return daily
 
 
-# ── 메인 ──────────────────────────────────────────────────────────────────────
+# ── 전체 파이프라인 ───────────────────────────────────────────────────────────
 
-def main():
-    print("=== RV / BPV / TPQ 계산 + 점프 감지 ===")
+def process_mfiv(input_path, output_path):
+    """MFIV 5분 데이터 → RV/BPV/TPQ + 점프 감지."""
+    print("\n=== MFIV RV / BPV / TPQ 계산 + 점프 감지 ===")
 
-    df_5min = pd.read_csv(INPUT_PATH, parse_dates=["obsdate", "obsdatetime"])
-    print(f"입력: {len(df_5min):,}행, {df_5min['obsdate'].min()} ~ {df_5min['obsdate'].max()}")
+    df_5min = pd.read_parquet(input_path)
+    df_5min = df_5min.rename(columns={"mfiv2": "price"})
 
-    # RV / BPV / TPQ
-    daily = compute_rv_bpv_tpq(df_5min)
-    print(f"일별 집계: {len(daily):,}일")
+    print(f"입력: {len(df_5min):,}행  "
+          f"{df_5min['obsdate'].min().date()} ~ {df_5min['obsdate'].max().date()}")
 
-    # BNS 점프
-    daily = detect_jumps(daily)
+    df_ret = compute_returns_mfiv(df_5min)
+
+    # 불규칙 간격 제거 후 실제 사용된 구간 수 확인
+    total_before = len(df_5min)
+    total_after  = len(df_ret)
+    print(f"5분 간격 필터링: {total_before:,} → {total_after:,}행 "
+          f"({total_before - total_after:,}개 불규칙 구간 제거)")
+
+    daily  = compute_rv_bpv_tpq(df_ret)
+    print(f"일별 집계: {len(daily):,}일  |  평균 M: {daily['M'].mean():.1f}")
+
+    daily = detect_jumps_bns(daily)
     print(f"BNS 점프 일수: {daily['jump_BNS'].sum()}")
 
-    # ABD 점프 (5분 데이터 재활용)
-    daily = detect_jumps_abd(df_5min, daily)
+    daily = detect_jumps_abd(df_ret, daily)
     print(f"ABD 점프 일수: {daily['jump_ABD_exist'].sum()}")
     print(f"공통 점프 일수: {daily['jump_common'].sum()}")
 
-    # 저장
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    daily.to_csv(OUTPUT_PATH, index=False)
-    print(f"\n저장 완료 → {OUTPUT_PATH}")
-    print(daily[[
-        "obsdate", "rv", "cv_BNS", "jv_BNS",
-        "jump_ABD_exist", "jump_common"
-    ]].describe())
+    daily.to_parquet(output_path, index=False)
+    print(f"저장 완료 → {output_path}")
+    return daily
+
+
+def process_futures(input_path, output_path):
+    """선물 5분 데이터 → RV/BPV/TPQ + 점프 감지."""
+    print("\n=== 선물 RV / BPV / TPQ 계산 + 점프 감지 ===")
+
+    df_5min = pd.read_parquet(input_path)
+
+    print(f"입력: {len(df_5min):,}행  "
+          f"{df_5min['obsdate'].min().date()} ~ {df_5min['obsdate'].max().date()}")
+
+    df_ret = compute_returns_futures(df_5min)
+    daily  = compute_rv_bpv_tpq(df_ret)
+    print(f"일별 집계: {len(daily):,}일  |  평균 M: {daily['M'].mean():.1f}")
+
+    daily = detect_jumps_bns(daily)
+    print(f"BNS 점프 일수: {daily['jump_BNS'].sum()}")
+
+    daily = detect_jumps_abd(df_ret, daily)
+    print(f"ABD 점프 일수: {daily['jump_ABD_exist'].sum()}")
+    print(f"공통 점프 일수: {daily['jump_common'].sum()}")
+
+    daily.to_parquet(output_path, index=False)
+    print(f"저장 완료 → {output_path}")
+    return daily
+
+
+# ── 메인 ──────────────────────────────────────────────────────────────────────
+
+def main():
+    process_mfiv(MFIV_5MIN_PATH, MFIV_VARIANCE_PATH)
+
+    if FUTURES_5MIN_PATH.exists():
+        process_futures(FUTURES_5MIN_PATH, FUTURES_VARIANCE_PATH)
+    else:
+        print(f"\n[SKIP] {FUTURES_5MIN_PATH.name} 없음")
 
 
 if __name__ == "__main__":

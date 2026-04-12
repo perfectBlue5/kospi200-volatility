@@ -1,136 +1,175 @@
 """
 step04_hawkes.py
 ────────────────
-점프 날짜 → Hawkes 모형 MLE 추정 → 일별 점프강도 λ_t 계산 → CSV 저장
+점프 날짜 → Hawkes 모형 MLE 추정 → 일별 점프강도 λ_t 계산 → parquet 저장
 
-기존 코드 문제: PyTorch Adam 10,000 iter → 불안정, 느림
-개선: scipy.optimize.minimize (L-BFGS-B) → 수렴 보장, ~10배 빠름
+Hawkes 지수 커널 과정 (식 2.21~2.23):
+  λ_t = μ + Σ_{t_q<t} α·e^{-β(t-t_q)}
+  log L (Ogata 1981): 식 2.22
+  R(q) 재귀: 식 2.23
 
-논문 수식:
-  식(2.21) λ_t = μ + Σ_{t_q<t} α × e^{-β(t-t_q)}
-  식(2.22) log-likelihood (Ogata 1981)
-  식(2.23) R(q) 재귀식
+입력:  output/mfiv_variance.parquet
+       output/futures_variance.parquet
+출력:  output/hawkes_lambda.parquet
 
-입력:  output/mfiv_variance.csv       (MFIV 점프)
-       output/futures_variance.csv    (선물 점프; step03을 선물에도 적용한 결과)
-출력:  output/hawkes_lambda.csv
+처리 흐름:
+  1. MFIV 점프 날짜 (BNS / ABD / Common) → Hawkes MLE 추정 → λ_MFIV 시계열
+  2. 선물 수익률 점프 날짜 (BNS / ABD / Common) → Hawkes MLE 추정 → λ_Return 시계열
+  3. 전체 영업일 격자에 합쳐서 저장
 """
 
 import warnings
+from typing import Optional
+
 import numpy as np
 import pandas as pd
 import scipy.optimize as opt
 import scipy.stats as stats
 
-from config import OUTPUT_ROOT, START_DATE, END_DATE, HAWKES_INIT
+from config import (
+    MFIV_VARIANCE_PATH, FUTURES_VARIANCE_PATH,
+    HAWKES_LAMBDA_PATH,
+    START_DATE, END_DATE,
+    HAWKES_INIT,
+)
 
-MFIV_VAR_PATH     = OUTPUT_ROOT / "mfiv_variance.csv"
-FUTURES_VAR_PATH  = OUTPUT_ROOT / "futures_variance.csv"
-OUTPUT_PATH       = OUTPUT_ROOT / "hawkes_lambda.csv"
+
+# ── 유틸 ──────────────────────────────────────────────────────────────────────
+
+def _to_days(dates, start_date: pd.Timestamp) -> np.ndarray:
+    """날짜 배열 → start_date 기준 경과 일수 (float)."""
+    return (pd.DatetimeIndex(dates) - start_date).total_seconds() / 86400
 
 
-# ── Hawkes log-likelihood (Ogata 1981, 식 2.22) ───────────────────────────────
+def _t_N(end_date: pd.Timestamp, start_date: pd.Timestamp) -> float:
+    """관측 종료 시점을 start_date 기준 일수로 변환."""
+    return (end_date - start_date).total_seconds() / 86400
 
-def _compute_R(t_diffs: np.ndarray, beta: float) -> np.ndarray:
+
+# ── Hawkes log-likelihood ─────────────────────────────────────────────────────
+
+def _compute_R(t_q_days: np.ndarray, beta: float) -> np.ndarray:
     """
     R(q) 재귀 계산 (식 2.23).
-    t_diffs: t_q - t_{q-1} 배열 (일 단위, 길이 Q)
+
+      R(0) = 0
+      R(q) = exp(-β·(t_q - t_{q-1})) · (1 + R(q-1))
+
+    t_q_days[q] - t_q_days[q-1]: q번째와 q-1번째 이벤트 사이의 실제 간격.
+    np.diff를 쓰지 않고 직접 인덱싱하여 off-by-one 오류를 원천 방지.
     """
-    Q = len(t_diffs)
+    Q = len(t_q_days)
     R = np.empty(Q)
     R[0] = 0.0
     for q in range(1, Q):
-        R[q] = np.exp(-beta * t_diffs[q - 1]) * (1.0 + R[q - 1])
+        dt   = t_q_days[q] - t_q_days[q - 1]
+        R[q] = np.exp(-beta * dt) * (1.0 + R[q - 1])
     return R
 
 
-def hawkes_neg_loglik(params: np.ndarray, t_q_days: np.ndarray,
+def hawkes_neg_loglik(params: np.ndarray,
+                      t_q_days: np.ndarray,
                       t_N: float) -> float:
     """
-    음의 log-likelihood (최소화 대상).
-    params    = [log_mu, log_alpha, log_beta]  (양수 보장을 위해 log 변환)
-    t_q_days  = jump 발생 시각 (start_date 기준 일수, 길이 Q)
-    t_N       = 마지막 관측일 (일수)
+    Hawkes 음의 log-likelihood (식 2.22, Ogata 1981).
+
+    log L = -μ·t_N
+            - (α/β)·Σ_q [1 - exp(-β·(t_N - t_q))]
+            + Σ_q log(μ + α·R(q))
+
+    log-space 파라미터: params = [log_μ, log_α, log_β]
+    → exp 취하면 항상 양수 보장.
+
+    수치 안정성:
+      - intensity = μ + α·R(q) ≤ 0이면 log 불가
+        → 조기에 1e10 반환하여 최적화기가 해당 방향을 피하게 함
     """
     log_mu, log_alpha, log_beta = params
     mu    = np.exp(log_mu)
     alpha = np.exp(log_alpha)
     beta  = np.exp(log_beta)
 
-    if beta <= 0 or mu <= 0 or alpha <= 0:
-        return 1e10
-
     Q = len(t_q_days)
     if Q == 0:
         return 1e10
 
-    # R(q) 재귀
-    t_diffs = np.diff(t_q_days, prepend=0.0)   # t_0 = 0 (start_date)
-    R = _compute_R(t_diffs, beta)
+    R         = _compute_R(t_q_days, beta)
+    intensity = mu + alpha * R
 
-    # 식(2.22) 세 항
-    term1 = -mu * t_N
-    term2 = -(alpha / beta) * np.sum(1 - np.exp(-beta * (t_N - t_q_days)))
-    term3 = np.sum(np.log(mu + alpha * R))
+    if np.any(intensity <= 0):
+        return 1e10
 
-    return -(term1 + term2 + term3)
+    term1  = -mu * t_N
+    term2  = -(alpha / beta) * np.sum(1.0 - np.exp(-beta * (t_N - t_q_days)))
+    term3  = np.sum(np.log(intensity))
+    loglik = term1 + term2 + term3
+
+    if not np.isfinite(loglik):
+        return 1e10
+
+    return -loglik
 
 
-def fit_hawkes(jump_dates: np.ndarray, start_date: pd.Timestamp,
-               end_date: pd.Timestamp) -> dict:
+def fit_hawkes(jump_dates,
+               start_date: pd.Timestamp,
+               end_date: pd.Timestamp) -> Optional[dict]:
     """
-    jump_dates : np.array of pd.Timestamp (점프 발생일)
-    returns    : {'mu', 'alpha', 'beta', 'mu_se', 'alpha_se', 'beta_se',
-                  'mu_pval', 'alpha_pval', 'beta_pval', 'loglik'}
-    """
-    # 일 단위 시간 변환
-    t_q_days = (jump_dates - start_date).astype("timedelta64[D]").astype(float)
-    t_N      = (end_date - start_date) / np.timedelta64(1, "D")
+    Hawkes MLE 추정 (log-space L-BFGS-B).
 
-    init = [
-        np.log(HAWKES_INIT["mu"]),
-        np.log(HAWKES_INIT["alpha"]),
-        np.log(HAWKES_INIT["beta"]),
-    ]
-    bounds = [(-10, 5), (-10, 5), (-10, 5)]   # log 공간에서 bounds
+    jump_dates가 비어있으면 추정 불가 → None 반환.
+    반환: μ, α, β, 표준오차(delta method), p-value, log-likelihood
+    """
+    if len(jump_dates) == 0:
+        warnings.warn("점프 날짜 없음 → Hawkes 추정 불가")
+        return None
+
+    t_q_days = _to_days(jump_dates, start_date)
+    t_N      = _t_N(end_date, start_date)
+
+    init   = [np.log(HAWKES_INIT["mu"]),
+              np.log(HAWKES_INIT["alpha"]),
+              np.log(HAWKES_INIT["beta"])]
+    bounds = [(-10, 5), (-10, 5), (-10, 5)]
 
     result = opt.minimize(
         hawkes_neg_loglik,
-        x0=init,
-        args=(t_q_days, t_N),
-        method="L-BFGS-B",
-        bounds=bounds,
-        options={"maxiter": 5000, "ftol": 1e-12, "gtol": 1e-8},
+        x0     = init,
+        args   = (t_q_days, t_N),
+        method = "L-BFGS-B",
+        bounds = bounds,
+        options= {"maxiter": 5000, "ftol": 1e-12, "gtol": 1e-8},
     )
 
     if not result.success:
         warnings.warn(f"Hawkes 수렴 실패: {result.message}")
 
-    mu    = np.exp(result.x[0])
-    alpha = np.exp(result.x[1])
-    beta  = np.exp(result.x[2])
+    mu     = np.exp(result.x[0])
+    alpha  = np.exp(result.x[1])
+    beta   = np.exp(result.x[2])
     loglik = -result.fun
 
-    # 표준오차: Hessian 역행렬 (log 공간) → delta method
+    # 표준오차: 수치 Hessian → 역행렬 → delta method
+    # delta method: se(exp(θ)) = exp(θ) · se(θ)
     try:
         hess = opt.approx_fprime(
             result.x,
             lambda p: opt.approx_fprime(
-                p, lambda q: hawkes_neg_loglik(q, t_q_days, t_N), 1e-5
+                p,
+                lambda q: hawkes_neg_loglik(q, t_q_days, t_N),
+                1e-5,
             ),
             1e-5,
         )
-        # hess는 이미 음의 log-likelihood의 2차 미분 (양수 정부호 기대)
-        cov_log = np.linalg.pinv(hess)
-        se_log  = np.sqrt(np.diag(np.abs(cov_log)))
-        # delta method: se(θ) = θ × se(log θ)
+        cov_log  = np.linalg.pinv(hess)
+        diag_var = np.diag(cov_log)
+        # 대각 원소 음수 → 수치적으로 신뢰 불가 → NaN
+        se_log   = np.where(diag_var >= 0, np.sqrt(diag_var), np.nan)
         mu_se    = mu    * se_log[0]
         alpha_se = alpha * se_log[1]
         beta_se  = beta  * se_log[2]
     except Exception:
         mu_se = alpha_se = beta_se = np.nan
 
-    # z-score & p-value (one-sided > 0)
     def pval(est, se):
         if np.isnan(se) or se == 0:
             return np.nan
@@ -142,103 +181,148 @@ def fit_hawkes(jump_dates: np.ndarray, start_date: pd.Timestamp,
         "mu_pval":    pval(mu,    mu_se),
         "alpha_pval": pval(alpha, alpha_se),
         "beta_pval":  pval(beta,  beta_se),
-        "loglik": loglik,
+        "loglik":     loglik,
     }
 
 
 # ── 일별 λ_t 계산 ─────────────────────────────────────────────────────────────
 
-def compute_lambda_series(params: dict, jump_dates: np.ndarray,
-                           date_range: pd.DatetimeIndex,
-                           start_date: pd.Timestamp) -> pd.Series:
+def compute_lambda_series(params: dict,
+                          jump_dates,
+                          date_range: pd.DatetimeIndex,
+                          start_date: pd.Timestamp) -> pd.Series:
     """
-    λ_t = μ + Σ_{t_q < t} α × e^{-β(t - t_q)}  (식 2.21)
-    date_range: 계산할 날짜 범위
+    λ_t = μ + Σ_{t_q < t} α·e^{-β(t-t_q)}  (식 2.21)
+
+    브로드캐스팅으로 벡터화:
+      diff[i, q] = t[i] - t_q[q]
+      t_q < t 조건 (diff > 0) 인 항만 합산.
+
+    점프가 없으면 fit_hawkes가 None을 반환하므로 이 함수는
+    항상 유효한 params와 함께 호출됨.
     """
     mu, alpha, beta = params["mu"], params["alpha"], params["beta"]
-    t_q_days = (jump_dates - start_date).astype("timedelta64[D]").astype(float)
 
-    lambdas = []
-    for d in date_range:
-        t = (d - start_date) / np.timedelta64(1, "D")
-        past = t_q_days[t_q_days < t]
-        lam = mu + alpha * np.sum(np.exp(-beta * (t - past)))
-        lambdas.append(lam)
+    t_q = np.array(_to_days(jump_dates, start_date))  # (Q,)
+    t   = np.array(_to_days(date_range, start_date))  # (N,)
+
+    if len(t_q) == 0:
+        return pd.Series(np.full(len(t), mu), index=date_range, name="lambda")
+
+    diff    = t[:, None] - t_q[None, :]               # (N, Q)
+    mask    = diff > 0                                 # t_q < t 조건
+    safe_diff = np.where(mask, diff, 0.0)
+    contrib = np.where(mask, alpha * np.exp(-beta * safe_diff), 0.0)
+    lambdas = mu + contrib.sum(axis=1)                # (N,)
 
     return pd.Series(lambdas, index=date_range, name="lambda")
+
+
+# ── 단일 점프 시계열 처리 헬퍼 ───────────────────────────────────────────────
+
+def _estimate_and_compute(jump_dates,
+                          label: str,
+                          date_range: pd.DatetimeIndex,
+                          start: pd.Timestamp,
+                          end: pd.Timestamp) -> Optional[pd.Series]:
+    """
+    jump_dates → fit_hawkes → compute_lambda_series.
+    추정 실패 시 None 반환 (호출부에서 SKIP 처리).
+    """
+    print(f"    점프 일수: {len(jump_dates)}")
+    if len(jump_dates) == 0:
+        print(f"    [SKIP] 점프 없음 → {label} 스킵")
+        return None
+
+    params = fit_hawkes(jump_dates.values, start, end)
+    if params is None:
+        return None
+
+    print(f"    μ={params['mu']:.4f}  α={params['alpha']:.4f}  "
+          f"β={params['beta']:.4f}  logL={params['loglik']:.2f}")
+
+    return compute_lambda_series(params, jump_dates.values, date_range, start)
 
 
 # ── 메인 ──────────────────────────────────────────────────────────────────────
 
 def main():
-    start = pd.Timestamp(START_DATE)
-    end   = pd.Timestamp(END_DATE)
-    date_range = pd.bdate_range(start=start, end=end)   # 영업일만
+    start      = pd.Timestamp(START_DATE)
+    end        = pd.Timestamp(END_DATE)
+    date_range = pd.bdate_range(start=start, end=end)
 
-    # ── MFIV 점프 ─────────────────────────────────────────────────────────
+    # ── MFIV 점프 Hawkes 추정 ─────────────────────────────────────────────
     print("=== MFIV 점프 Hawkes 추정 ===")
-    df_mfiv = pd.read_csv(MFIV_VAR_PATH, parse_dates=["obsdate"])
+    df_mfiv = pd.read_parquet(MFIV_VARIANCE_PATH)
     df_mfiv = df_mfiv[df_mfiv["obsdate"].between(start, end)]
 
     results_mfiv = {}
     for jump_col, label in [
-        ("jump_BNS",    "BNS"),
+        ("jump_BNS",       "BNS"),
         ("jump_ABD_exist", "ABD"),
-        ("jump_common", "Common"),
+        ("jump_common",    "Common"),
     ]:
-        jump_dates = df_mfiv.loc[df_mfiv[jump_col] == 1, "obsdate"].values
-        jump_dates = pd.DatetimeIndex(jump_dates)
-        print(f"  MFIV {label}: {len(jump_dates)}일 점프")
+        print(f"\n  [MFIV {label}]")
+        jump_dates = df_mfiv.loc[df_mfiv[jump_col] == 1, "obsdate"]
+        lam = _estimate_and_compute(jump_dates, label, date_range, start, end)
+        if lam is not None:
+            results_mfiv[f"lambda_MFIV_{label}"] = lam
 
-        params = fit_hawkes(jump_dates, start, end)
-        print(f"    μ={params['mu']:.4f}  α={params['alpha']:.4f}  "
-              f"β={params['beta']:.4f}  logL={params['loglik']:.1f}")
-
-        lam_series = compute_lambda_series(params, jump_dates.values, date_range, start)
-        results_mfiv[f"lambda_MFIV_{label}"] = lam_series
-
-    # ── 선물(Return) 점프 ─────────────────────────────────────────────────
+    # ── 선물 수익률 점프 Hawkes 추정 ──────────────────────────────────────
     print("\n=== 선물 수익률 점프 Hawkes 추정 ===")
-    df_futures = pd.read_csv(FUTURES_VAR_PATH, parse_dates=["obsdate"])
-    df_futures = df_futures[df_futures["obsdate"].between(start, end)]
-
     results_ret = {}
-    for jump_col, label in [
-        ("jump_BNS",    "BNS"),
-        ("jump_ABD_exist", "ABD"),
-        ("jump_common", "Common"),
-    ]:
-        if jump_col not in df_futures.columns:
-            continue
-        jump_dates = df_futures.loc[df_futures[jump_col] == 1, "obsdate"].values
-        jump_dates = pd.DatetimeIndex(jump_dates)
-        print(f"  Return {label}: {len(jump_dates)}일 점프")
 
-        params = fit_hawkes(jump_dates, start, end)
-        print(f"    μ={params['mu']:.4f}  α={params['alpha']:.4f}  "
-              f"β={params['beta']:.4f}  logL={params['loglik']:.1f}")
+    if not FUTURES_VARIANCE_PATH.exists():
+        print(f"[WARNING] {FUTURES_VARIANCE_PATH.name} 없음 → 선물 점프 스킵")
+    else:
+        df_futures = pd.read_parquet(FUTURES_VARIANCE_PATH)
+        df_futures = df_futures[df_futures["obsdate"].between(start, end)]
 
-        lam_series = compute_lambda_series(params, jump_dates.values, date_range, start)
-        results_ret[f"lambda_Return_{label}"] = lam_series
+        for jump_col, label in [
+            ("jump_BNS",       "BNS"),
+            ("jump_ABD_exist", "ABD"),
+            ("jump_common",    "Common"),
+        ]:
+            print(f"\n  [Return {label}]")
+            if jump_col not in df_futures.columns:
+                print(f"    [SKIP] {jump_col} 컬럼 없음")
+                continue
+
+            jump_dates = df_futures.loc[df_futures[jump_col] == 1, "obsdate"]
+            lam = _estimate_and_compute(jump_dates, label, date_range, start, end)
+            if lam is not None:
+                results_ret[f"lambda_Return_{label}"] = lam
 
     # ── 합치기 & 저장 ─────────────────────────────────────────────────────
     df_lambda = pd.DataFrame({"obsdate": date_range})
+
     for name, series in {**results_mfiv, **results_ret}.items():
         df_lambda[name] = series.values
 
-    # MFIV variance에서 jump 컬럼 가져오기 (reference)
+    # MFIV 점프 컬럼 참조용 (step05에서 window별 필터링에 사용)
     df_lambda = df_lambda.merge(
         df_mfiv[["obsdate", "jump_BNS", "jump_ABD_exist", "jump_common"]].rename(
-            columns={"jump_BNS": "jump_MFIV_BNS",
-                     "jump_ABD_exist": "jump_MFIV_ABD",
-                     "jump_common": "jump_MFIV_Common"}
+            columns={
+                "jump_BNS":       "jump_MFIV_BNS",
+                "jump_ABD_exist": "jump_MFIV_ABD",
+                "jump_common":    "jump_MFIV_Common",
+            }
         ),
-        on="obsdate", how="left"
+        on="obsdate",
+        how="left",
     )
 
-    df_lambda.to_csv(OUTPUT_PATH, index=False)
-    print(f"\n저장 완료 → {OUTPUT_PATH}")
-    print(df_lambda.describe())
+    df_lambda.to_parquet(HAWKES_LAMBDA_PATH, index=False)
+
+    print(f"\n저장 완료 → {HAWKES_LAMBDA_PATH}")
+    print(f"행 수: {len(df_lambda):,}  |  날짜 범위: "
+          f"{df_lambda['obsdate'].min().date()} ~ {df_lambda['obsdate'].max().date()}")
+
+    # λ 기술통계 출력 (×100 = percentage 단위로 직접 확인 가능)
+    lambda_cols = [c for c in df_lambda.columns if c.startswith("lambda_")]
+    if lambda_cols:
+        print("\nλ 기술통계 (×100, percentage 단위):")
+        print((df_lambda[lambda_cols] * 100).describe().round(4).to_string())
 
 
 if __name__ == "__main__":
